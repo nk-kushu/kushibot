@@ -78,18 +78,27 @@ class ResearchGateway implements IModelGateway {
   calls = 0;
   uncertain = false;
   cancel: AbortController | undefined;
+  /** Per call, in order: "garbage" answers with text that is not a JSON action, anything else (or nothing left) answers normally. */
+  script: Array<"garbage" | "normal"> = [];
+  /** The last user message of every call, as the model saw it. */
+  seen: string[] = [];
   async generate(request: ModelRequest, _controls: ModelCallControl): Promise<ModelReply> {
     this.calls++;
     this.cancel?.abort();
-    const last = JSON.parse(request.messages[request.messages.length - 1].text) as {
-      observation?: { value: { answer: string } };
+    const lastText = request.messages[request.messages.length - 1].text;
+    this.seen.push(lastText);
+    const last = JSON.parse(lastText) as {
+      observation?: { value?: { answer: string } };
     };
-    const action = last.observation
-      ? { kind: "final", value: { answer: last.observation.value.answer } }
-      : { kind: "tool", toolId: "lookup", arguments: { key: "answer" } };
+    const garbage = this.script.shift() === "garbage";
+    const action = garbage
+      ? 'tool="lookup" key="answer" type="string"'
+      : last.observation?.value
+        ? { kind: "final", value: { answer: last.observation.value.answer } }
+        : { kind: "tool", toolId: "lookup", arguments: { key: "answer" } };
     return {
       status: "completed",
-      text: JSON.stringify(action),
+      text: typeof action === "string" ? action : JSON.stringify(action),
       providerId: "research",
       modelId: "fixture",
       responseId: "response:1",
@@ -315,12 +324,46 @@ export async function verifyAgents(): Promise<void> {
     "result contract",
   );
 
+  await verifyInvalidActionRetry();
+
   await verifyAgentDebugEvents();
 
   const concurrent = new ResearchFixture().create();
   const active = concurrent.run({ question: "First?" });
   await expectRejection(() => concurrent.run({ question: "Second?" }), "already running");
   await active;
+}
+
+/** A reply that is not one JSON action costs one correction, not the whole run; two in a row stop it. */
+async function verifyInvalidActionRetry(): Promise<void> {
+  const once = new ResearchFixture();
+  once.gateway.script = ["garbage"];
+  const recovered = await once.create().run({ question: "Retry once?" });
+  if (
+    recovered.result?.answer !== "42" ||
+    recovered.snapshot.outcome?.status !== "completed" ||
+    once.gateway.calls !== 3 ||
+    !/discarded[\s\S]*exactly one JSON object/.test(once.gateway.seen[1] ?? "") ||
+    !(once.gateway.seen[1] ?? "").includes('"correction"')
+  )
+    throw new Error("One invalid action must be corrected once and the run must continue.");
+
+  const twice = new ResearchFixture();
+  twice.gateway.script = ["garbage", "garbage"];
+  const stopped = await twice.create().run({ question: "Retry twice?" });
+  if (
+    stopped.result !== null ||
+    stopped.snapshot.outcome?.status === "completed" ||
+    twice.gateway.calls !== 2 ||
+    twice.definition.toolCalls !== 0
+  )
+    throw new Error("Two invalid actions in a row must stop the run without running any tool.");
+
+  const apart = new ResearchFixture();
+  apart.gateway.script = ["garbage", "normal", "garbage"];
+  const separated = await apart.create().run({ question: "Retry apart?" });
+  if (separated.result?.answer !== "42" || separated.snapshot.outcome?.status !== "completed")
+    throw new Error("A valid action between two invalid ones must reset the count.");
 }
 
 async function verifyAgentDebugEvents(): Promise<void> {

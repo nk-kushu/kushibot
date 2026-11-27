@@ -22,11 +22,16 @@ import { AgentActionParser } from "./AgentActionParser.js";
 import type { IScopedDebugRecorder } from "../../events/debug/IScopedDebugRecorder.js";
 import { NoopDebugRecorder } from "../../events/debug/NoopDebugRecorder.js";
 import type { ExecutionBoundaryGuard as Guard } from "../../execution-control/ExecutionBoundaryGuard.js";
+/** A reply that is not one valid JSON action is discarded and the model is asked again; this many in a row stop the session. */
+const MAX_CONSECUTIVE_INVALID_ACTIONS = 2;
+const INVALID_ACTION_CORRECTION =
+  'Your last reply was not a single valid JSON action and was discarded. Reply with exactly one JSON object and nothing else: {"kind":"tool","toolId":"...","arguments":{...}}, {"kind":"note","entry":{"text":"...","evidenceRefs":[]}} or {"kind":"final","value":{...}}. One tool call per reply: to use several tools, call them one at a time.';
 export class AgenticSession<TResult> {
   private started = false;
   private readonly notebook = new DraftNotebook();
   private observation: JsonValue | null = null;
   private turn = 0;
+  private invalidActions = 0;
   private readonly pending = new Set<string>();
   private readonly sessionId: string;
   private readonly maxTurns: number;
@@ -92,7 +97,15 @@ export class AgenticSession<TResult> {
       ...(action?.kind === "note" ? { summary: action.entry.text } : {}),
       ...(action?.kind === "tool" ? { relatedRefs: [`tool:${action.toolId}`] } : {}),
     });
-    if (action === null) return this.finish(this.stopped("no-progress", "Invalid model action."), context);
+    if (action === null) {
+      this.invalidActions += 1;
+      if (this.invalidActions >= MAX_CONSECUTIVE_INVALID_ACTIONS) return this.finish(this.stopped("no-progress", "Invalid model action."), context);
+      this.debug.event("policy.applied", "warn", { operation: "session.action.correction", nextState: "retry", summary: "The reply was not one valid JSON action; the model is asked to reply again." });
+      this.observation = { correction: INVALID_ACTION_CORRECTION };
+      new DebugContentRecorder(this.debug).record("observation", this.observation);
+      return null;
+    }
+    this.invalidActions = 0;
     const after = guard.check(); if (after !== null) return this.finish(this.stopped(after.code, after.message), context);
     if (action.kind === "note") {
       const appended = this.notebook.append(action.entry);
