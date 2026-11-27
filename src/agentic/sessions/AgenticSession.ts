@@ -128,7 +128,9 @@ export class AgenticSession<TResult> {
     const checked = await this.result.validate(action.value);
     if (!checked.valid) {
       this.debug.event("policy.applied", "warn", { operation: "session.acceptance", nextState: "schema-rejected", summary: "The final result failed the result contract; the model is asked to correct it." });
-      this.observation = { correction: "Result schema rejected." };
+      // The contract's own messages tell the model what to return; without them it has to guess the shape.
+      const why = checked.issues.slice(0, 3).map(issue => `${issue.path.length > 0 ? issue.path.join(".") : "result"}: ${issue.message}`).join("; ").slice(0, 400);
+      this.observation = { correction: why ? `Result schema rejected. ${why}` : "Result schema rejected." };
       new DebugContentRecorder(this.debug).record("observation", this.observation); return null;
     }
     const decision = await this.acceptance.apply({ candidate: checked.value, view: this.view() });

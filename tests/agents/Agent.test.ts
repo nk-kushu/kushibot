@@ -79,7 +79,7 @@ class ResearchGateway implements IModelGateway {
   uncertain = false;
   cancel: AbortController | undefined;
   /** Per call, in order: "garbage" answers with text that is not a JSON action, anything else (or nothing left) answers normally. */
-  script: Array<"garbage" | "normal"> = [];
+  script: Array<"garbage" | "wrongshape" | "normal"> = [];
   /** The last user message of every call, as the model saw it. */
   seen: string[] = [];
   async generate(request: ModelRequest, _controls: ModelCallControl): Promise<ModelReply> {
@@ -90,10 +90,13 @@ class ResearchGateway implements IModelGateway {
     const last = JSON.parse(lastText) as {
       observation?: { value?: { answer: string } };
     };
-    const garbage = this.script.shift() === "garbage";
-    const action = garbage
-      ? 'tool="lookup" key="answer" type="string"'
-      : last.observation?.value
+    const step = this.script.shift();
+    const action =
+      step === "garbage"
+        ? 'tool="lookup" key="answer" type="string"'
+        : step === "wrongshape"
+          ? { kind: "final", value: { idea: "x", coreFeatures: ["y"] } }
+          : last.observation?.value
         ? { kind: "final", value: { answer: last.observation.value.answer } }
         : { kind: "tool", toolId: "lookup", arguments: { key: "answer" } };
     return {
@@ -358,6 +361,16 @@ async function verifyInvalidActionRetry(): Promise<void> {
     twice.definition.toolCalls !== 0
   )
     throw new Error("Two invalid actions in a row must stop the run without running any tool.");
+
+  const shape = new ResearchFixture();
+  shape.gateway.script = ["normal", "wrongshape"];
+  const corrected = await shape.create().run({ question: "Wrong shape?" });
+  if (
+    corrected.result?.answer !== "42" ||
+    corrected.snapshot.outcome?.status !== "completed" ||
+    !/Result schema rejected\. result: Answer is required\./.test(shape.gateway.seen[2] ?? "")
+  )
+    throw new Error("A final result of the wrong shape must be rejected with the contract's own message so the model can fix it.");
 
   const apart = new ResearchFixture();
   apart.gateway.script = ["garbage", "normal", "garbage"];
