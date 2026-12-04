@@ -2,7 +2,13 @@ import type { IAgentRunOptions } from "./IAgentRunOptions.js";
 import type { IAgentRuntimeOptions } from "./IAgentRuntimeOptions.js";
 import type { IClock } from "../contracts/runtime/IClock.js";
 import type { IIdGenerator } from "../contracts/runtime/IIdGenerator.js";
-import { AgentRunRuntime } from "./AgentRunRuntime.js";
+import {
+  AgentRunRuntime,
+  DEFAULT_TURN_OUTPUT_TOKENS,
+  MAX_INCOMPLETE_TURN_RETRIES,
+  MAX_TURN_OUTPUT_TOKENS,
+  validateObservationRetention,
+} from "./AgentRunRuntime.js";
 import { InMemoryAgentStoreFactory } from "./memory/InMemoryAgentStoreFactory.js";
 import { ModelRequestValidator } from "../agentic/model/ModelRequestValidator.js";
 import { SystemClock } from "../runtime/SystemClock.js";
@@ -26,9 +32,15 @@ export class AgentRuntimeFactory {
       ["maxTurns", options.maxTurns ?? 30, 128],
       ["timeoutMs", options.timeoutMs ?? 600_000, 2_147_483_647],
       ["modelTimeoutMs", options.modelTimeoutMs ?? 60_000, 2_147_483_647],
+      ["turnOutputTokens", options.turnOutputTokens ?? DEFAULT_TURN_OUTPUT_TOKENS, MAX_TURN_OUTPUT_TOKENS],
     ] as const)
       if (!Number.isSafeInteger(value) || value < 1 || value > max)
         throw new Error(`Invalid ${name}.`);
+    const retries = options.incompleteTurnRetries ?? 0;
+    if (!Number.isSafeInteger(retries) || retries < 0 || retries > MAX_INCOMPLETE_TURN_RETRIES)
+      throw new Error("Invalid incompleteTurnRetries.");
+    if (options.observationRetention !== undefined)
+      this.options = { ...this.options, observationRetention: validateObservationRetention(options.observationRetention) };
     new ModelRequestValidator().validate(
       {
         instructions: "Validate profile.",
@@ -107,6 +119,9 @@ export class AgentRuntimeFactory {
       this.options.profile,
       this.options.modelTimeoutMs ?? 60_000,
       debug,
+      this.options.turnOutputTokens ?? DEFAULT_TURN_OUTPUT_TOKENS,
+      this.options.incompleteTurnRetries ?? 0,
+      this.options.observationRetention ?? {},
     );
   }
 }

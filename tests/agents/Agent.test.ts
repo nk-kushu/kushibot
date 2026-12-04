@@ -79,7 +79,11 @@ class ResearchGateway implements IModelGateway {
   uncertain = false;
   cancel: AbortController | undefined;
   /** Per call, in order: "garbage" answers with text that is not a JSON action, anything else (or nothing left) answers normally. */
-  script: Array<"garbage" | "wrongshape" | "normal"> = [];
+  script: Array<"garbage" | "wrongshape" | "incomplete" | "tool" | "normal"> = [];
+  /** Every call's full message list, as the model saw it. */
+  conversations: string[][] = [];
+  /** The output-token budget every call asked for. */
+  outputTokens: number[] = [];
   /** The last user message of every call, as the model saw it. */
   seen: string[] = [];
   async generate(request: ModelRequest, _controls: ModelCallControl): Promise<ModelReply> {
@@ -87,6 +91,8 @@ class ResearchGateway implements IModelGateway {
     this.cancel?.abort();
     const lastText = request.messages[request.messages.length - 1].text;
     this.seen.push(lastText);
+    this.outputTokens.push(request.maxOutputTokens);
+    this.conversations.push(request.messages.map((message) => message.text));
     const last = JSON.parse(lastText) as {
       observation?: { value?: { answer: string } };
     };
@@ -96,12 +102,14 @@ class ResearchGateway implements IModelGateway {
         ? 'tool="lookup" key="answer" type="string"'
         : step === "wrongshape"
           ? { kind: "final", value: { idea: "x", coreFeatures: ["y"] } }
+          : step === "tool"
+            ? { kind: "tool", toolId: "lookup", arguments: { key: "answer" } }
           : last.observation?.value
         ? { kind: "final", value: { answer: last.observation.value.answer } }
         : { kind: "tool", toolId: "lookup", arguments: { key: "answer" } };
     return {
-      status: "completed",
-      text: typeof action === "string" ? action : JSON.stringify(action),
+      status: step === "incomplete" ? "incomplete" : "completed",
+      text: step === "incomplete" ? "" : typeof action === "string" ? action : JSON.stringify(action),
       providerId: "research",
       modelId: "fixture",
       responseId: "response:1",
@@ -239,12 +247,18 @@ class ResearchFixture {
     providerId: "research",
     modelId: "fixture",
     contextTokens: 100_000,
-    maxOutputTokens: 4096,
+    maxOutputTokens: 16_000,
     maxRequestBytes: 1_048_576,
     maxResponseBytes: 1_048_576,
     supportsPromptCacheKey: false,
   };
-  create(modelCalls = 10, debug?: IScopedDebugRecorderFactory): Agent<Question, Answer> {
+  create(
+    modelCalls = 10,
+    debug?: IScopedDebugRecorderFactory,
+    turnOutputTokens?: number,
+    incompleteTurnRetries?: number,
+    observationRetention?: Readonly<Record<string, number>>,
+  ): Agent<Question, Answer> {
     return new Agent({
       id: "research",
       requestContract: new QuestionContract(),
@@ -255,6 +269,9 @@ class ResearchFixture {
         stores: this.stores,
         limits: { modelCalls },
         ...(debug ? { debug } : {}),
+        ...(turnOutputTokens !== undefined ? { turnOutputTokens } : {}),
+        ...(incompleteTurnRetries !== undefined ? { incompleteTurnRetries } : {}),
+        ...(observationRetention !== undefined ? { observationRetention } : {}),
       }),
     });
   }
@@ -459,6 +476,75 @@ async function verifyAgentDebugEvents(): Promise<void> {
     throw new Error("Agent runs must report the artifacts they collected.");
   const quiet = await new ResearchFixture().create().run({ question: "Untraced?" });
   if (quiet.result?.answer !== "42") throw new Error("Agents without debug must still run.");
+  await verifyTurnOutputTokens();
+  await verifyObservationRetention();
+  await verifyModelTokens();
+}
+
+/** A tool observation older than its retention is replaced by a short note; others stay in full. */
+async function verifyObservationRetention(): Promise<void> {
+  const kept = new ResearchFixture();
+  kept.gateway.script = ["tool", "tool"];
+  await kept.create().run({ question: "Keep everything?" });
+  if (kept.gateway.conversations.at(-1)!.some((text) => text.includes('"elided":true')))
+    throw new Error("Observations must stay in full when no retention is configured.");
+  const shortened = new ResearchFixture();
+  shortened.gateway.script = ["tool", "tool"];
+  const result = await shortened.create(10, undefined, undefined, undefined, { lookup: 1 }).run({ question: "Shorten old reads?" });
+  if (result.result?.answer !== "42") throw new Error("A run with observation retention must still finish.");
+  const last = shortened.gateway.conversations.at(-1)!;
+  const observations = last.filter((text) => text.startsWith('{"observation"'));
+  if (observations.length !== 2 || !observations[0]!.includes('"elided":true') || !observations[0]!.includes("Call lookup again"))
+    throw new Error("The older lookup observation must be replaced by a note naming the tool.");
+  if (observations[1]!.includes('"elided":true')) throw new Error("The newest observation must stay in full.");
+  for (const bad of [{ lookup: 0 }, { lookup: 129 }, { "": 2 }] as Array<Record<string, number>>)
+    if ((() => { try { new ResearchFixture().create(10, undefined, undefined, undefined, bad); return true; } catch { return false; } })())
+      throw new Error(`observationRetention ${JSON.stringify(bad)} must be rejected.`);
+}
+
+/** The run result sums the tokens of every model call. */
+async function verifyModelTokens(): Promise<void> {
+  const fixture = new ResearchFixture();
+  const result = await fixture.create().run({ question: "Count tokens?" });
+  const tokens = result.modelTokens;
+  if (tokens.modelCalls !== fixture.gateway.calls || tokens.inputTokens !== 10 * fixture.gateway.calls || tokens.outputTokens !== 10 * fixture.gateway.calls)
+    throw new Error(`modelTokens must sum every call's usage: ${JSON.stringify(tokens)}.`);
+}
+
+/** The per-turn output budget defaults to 4096, follows the runtime option, and is capped by the profile. */
+async function verifyTurnOutputTokens(): Promise<void> {
+  const standard = new ResearchFixture();
+  await standard.create().run({ question: "Default budget?" });
+  if (standard.gateway.outputTokens.some((tokens) => tokens !== 4096))
+    throw new Error("Agent turns must ask for 4096 output tokens by default.");
+  const raised = new ResearchFixture();
+  await raised.create(10, undefined, 12_000).run({ question: "Raised budget?" });
+  if (raised.gateway.outputTokens.length === 0 || raised.gateway.outputTokens.some((tokens) => tokens !== 12_000))
+    throw new Error("Agent turns must ask for the configured turnOutputTokens.");
+  const capped = new ResearchFixture();
+  await capped.create(10, undefined, 64_000).run({ question: "Capped budget?" });
+  if (capped.gateway.outputTokens.some((tokens) => tokens !== 16_000))
+    throw new Error("turnOutputTokens must be capped by the profile's maxOutputTokens.");
+  if ((() => { try { new ResearchFixture().create(10, undefined, 0); return true; } catch { return false; } })())
+    throw new Error("A non-positive turnOutputTokens must be rejected.");
+  const cut = new ResearchFixture();
+  cut.gateway.script = ["incomplete"];
+  const stopped = await cut.create(10, undefined, 2048).run({ question: "Cut off?" });
+  if (stopped.result !== null || !JSON.stringify(stopped.snapshot.outcome).includes("cut off at 2048 output tokens"))
+    throw new Error("A reply cut off by the output budget must say so and name the budget.");
+  // A cut-off reply is asked again when retries are configured; the retry is a separate budgeted call.
+  const retried = new ResearchFixture();
+  retried.gateway.script = ["incomplete"];
+  const recovered = await retried.create(10, undefined, 2048, 1).run({ question: "Retry?" });
+  if (recovered.result?.answer !== "42" || retried.gateway.calls !== 3)
+    throw new Error("An incomplete reply must be retried once when incompleteTurnRetries is 1.");
+  const exhausted = new ResearchFixture();
+  exhausted.gateway.script = ["incomplete", "incomplete"];
+  const gaveUp = await exhausted.create(10, undefined, 2048, 1).run({ question: "Retry twice?" });
+  if (gaveUp.result !== null || !JSON.stringify(gaveUp.snapshot.outcome).includes("after 1 retry"))
+    throw new Error("Retries must stop at the configured count and say so.");
+  if ((() => { try { new ResearchFixture().create(10, undefined, undefined, 6); return true; } catch { return false; } })())
+    throw new Error("incompleteTurnRetries above the maximum must be rejected.");
 }
 
 async function expectRejection(

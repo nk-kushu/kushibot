@@ -88,8 +88,15 @@ agent workflow without any model sessions.
 
 The built-in model conversation requests one JSON action per turn: `tool`, `note`,
 or `final`. It retains bounded conversation history and stops when its context
-cannot fit. It uses a conservative byte-based input token bound and up to 4096
-output tokens per call, capped by the supplied profile. Model gateway timeout,
+cannot fit. It uses a conservative byte-based input token bound and up to
+`turnOutputTokens` output tokens per call (default 4096), capped by the supplied
+profile. Set it on `AgentRuntimeFactory`, or per model on an `AgentModelBinding`;
+reasoning models count their thinking against it. `incompleteTurnRetries` asks the model again when a reply
+is cut off at that budget. `observationRetention` maps a tool id to the number of
+later model turns its observation stays in full; after that a short note (tool,
+size, "call it again") replaces it, so a large read is not re-sent on every turn.
+Every run result carries `modelTokens`: model calls, input, cached input, output
+and reasoning tokens summed over the invocation. Model gateway timeout,
 usage accounting, cancellation, and unknown provider usage use existing Kushibot
 mechanisms. It is a simple bounded session strategy; specialized applications
 may continue using `ComposedAgentTurn` and their own task factories for richer

@@ -205,6 +205,7 @@ export class Agent<TTask, TResult> {
       outcome,
       snapshot: await runtime.stores.workflow.read(),
       usage: await runtime.stores.usage.read(),
+      modelTokens: runtime.modelTokens.snapshot(),
       journal: (await runtime.stores.readJournal?.()) ?? [],
       artifacts,
     };

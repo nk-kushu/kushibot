@@ -10,7 +10,15 @@ import { BudgetedModelCall } from "../agentic/model/BudgetedModelCall.js";
 import { NoopDebugRecorder } from "../events/debug/NoopDebugRecorder.js";
 
 /** Where a context message came from: the task, the model's own action, or what it observed. */
-type Segment = Readonly<{ kind: "task" | "assistant" | "observation"; source: string; bytes: number }>;
+type Segment = {
+  readonly kind: "task" | "assistant" | "observation";
+  readonly source: string;
+  bytes: number;
+  /** For a tool observation: the tool id as the model called it. */
+  readonly toolId?: string;
+  /** Set once a short note has replaced the observation's content. */
+  elided?: boolean;
+};
 
 /** Bounded JSON-action conversation over the standard budgeted model gateway. */
 export class AgentModelTurn implements IAgentTurn {
@@ -25,6 +33,12 @@ export class AgentModelTurn implements IAgentTurn {
     private readonly timeoutMs: number,
     /** Reports what the context window holds before each model call; records nothing by default. */
     private readonly debug: IScopedDebugRecorder = new NoopDebugRecorder(),
+    /** Output tokens to request per call, capped by the profile; reasoning models spend part of them thinking. */
+    private readonly turnOutputTokens = 4096,
+    /** Extra calls for a turn whose reply came back `incomplete`; each one is charged to the run's budget. */
+    private readonly incompleteRetries = 0,
+    /** Tool id → later model turns its observation stays in full; see `IAgentRuntimeOptions.observationRetention`. */
+    private readonly observationRetention: Readonly<Record<string, number>> = {},
   ) {
     const text = JSON.stringify(input);
     this.messages = [{ role: "user", text }];
@@ -35,9 +49,16 @@ export class AgentModelTurn implements IAgentTurn {
     if (view.lastObservation !== null) {
       const text = JSON.stringify({ observation: view.lastObservation });
       this.messages.push({ role: "user", text });
-      added = { kind: "observation", source: AgentModelTurn.source(view.lastObservation), bytes: AgentModelTurn.bytes(text) };
+      const toolId = AgentModelTurn.toolId(view.lastObservation);
+      added = {
+        kind: "observation",
+        source: AgentModelTurn.source(view.lastObservation),
+        bytes: AgentModelTurn.bytes(text),
+        ...(toolId ? { toolId } : {}),
+      };
       this.segments.push(added);
     }
+    this.elideOldObservations();
     const instructions = [
       this.instructions,
       "Respond with exactly one JSON action, no markdown. Actions:",
@@ -48,7 +69,7 @@ export class AgentModelTurn implements IAgentTurn {
     ].join("\n");
     const inputTokenUpperBound =
       AgentModelTurn.bytes(JSON.stringify({ instructions, messages: this.messages })) + 1024;
-    const maxOutputTokens = Math.min(4096, this.profile.maxOutputTokens);
+    const maxOutputTokens = Math.min(this.turnOutputTokens, this.profile.maxOutputTokens);
     const full =
       inputTokenUpperBound + maxOutputTokens > this.profile.contextTokens ||
       this.messages.length > 128;
@@ -71,21 +92,18 @@ export class AgentModelTurn implements IAgentTurn {
         reason: { code: "limit-reached", message: "Agent session context limit reached." },
       };
     }
-    const response = await this.call.run(
-      {
-        instructions,
-        messages: this.messages,
-        maxOutputTokens,
-        inputTokenUpperBound,
-        promptCacheKey: null,
-      },
-      {
-        operationId: context.identity.operationId,
-        signal: context.signal,
-        deadlineEpochMs: context.deadlineEpochMs,
-        timeoutMs: this.timeoutMs,
-      },
-    );
+    let response = await this.ask(instructions, inputTokenUpperBound, maxOutputTokens, context, 0);
+    for (let retry = 1; retry <= this.incompleteRetries; retry++) {
+      if (response.status !== "received" || response.stopReason || response.reply.status !== "incomplete") break;
+      // A reasoning model can spend the whole budget thinking; another sample usually answers.
+      this.debug.event("progress.reported", "warn", {
+        operation: "model.retry",
+        code: "REPLY_INCOMPLETE",
+        summary: `Model reply was cut off at ${maxOutputTokens} output tokens; retrying (${retry} of ${this.incompleteRetries}).`,
+        metrics: { retry, maxRetries: this.incompleteRetries, maxOutputTokens, outputTokens: response.reply.usage?.outputTokens ?? 0, reasoningTokens: response.reply.usage?.reasoningTokens ?? 0 },
+      });
+      response = await this.ask(instructions, inputTokenUpperBound, maxOutputTokens, context, retry);
+    }
     if (response.status !== "received") return response;
     if (response.reply.usage === null)
       return { status: "uncertain", operationId: context.identity.operationId };
@@ -93,11 +111,56 @@ export class AgentModelTurn implements IAgentTurn {
     if (response.reply.status !== "completed")
       return {
         status: "stopped",
-        reason: { code: "no-progress", message: "Model did not return a complete action." },
+        reason: {
+          code: "no-progress",
+          message:
+            response.reply.status === "incomplete"
+              ? `Model reply was cut off at ${maxOutputTokens} output tokens before a complete action${this.incompleteRetries > 0 ? ` (after ${this.incompleteRetries} ${this.incompleteRetries === 1 ? "retry" : "retries"})` : ""}; raise turnOutputTokens or limit the model's reasoning.`
+              : "Model did not return a complete action.",
+        },
       };
     this.messages.push({ role: "assistant", text: response.reply.text });
     this.segments.push({ kind: "assistant", source: AgentModelTurn.action(response.reply.text), bytes: AgentModelTurn.bytes(response.reply.text) });
     return { status: "text", text: response.reply.text };
+  }
+
+  /**
+   * Replaces a tool observation with a short note once more model turns have followed it than `observationRetention` allows
+   * for that tool. The model's own actions stay, so it still knows what it did and can call the tool again.
+   */
+  private elideOldObservations(): void {
+    let laterTurns = 0;
+    for (let index = this.segments.length - 1; index >= 0; index--) {
+      const segment = this.segments[index]!;
+      if (segment.kind === "assistant") laterTurns++;
+      if (segment.kind !== "observation" || segment.elided || !segment.toolId) continue;
+      const keep = this.observationRetention[segment.toolId];
+      if (keep === undefined || laterTurns < keep) continue;
+      const text = JSON.stringify({
+        observation: {
+          toolId: segment.toolId,
+          elided: true,
+          originalBytes: segment.bytes,
+          note: `Removed ${laterTurns} turns later to save context. Call ${segment.toolId} again if you need this content.`,
+        },
+      });
+      this.messages[index] = { role: "user", text };
+      segment.bytes = AgentModelTurn.bytes(text);
+      segment.elided = true;
+    }
+  }
+
+  /** One model call; a retry gets its own operation id so the budget ledger reserves it separately. */
+  private ask(instructions: string, inputTokenUpperBound: number, maxOutputTokens: number, context: IExecutionContext, attempt: number) {
+    return this.call.run(
+      { instructions, messages: this.messages, maxOutputTokens, inputTokenUpperBound, promptCacheKey: null },
+      {
+        operationId: attempt === 0 ? context.identity.operationId : `${context.identity.operationId}:retry${attempt}`,
+        signal: context.signal,
+        deadlineEpochMs: context.deadlineEpochMs,
+        timeoutMs: this.timeoutMs,
+      },
+    );
   }
 
   /**
@@ -113,6 +176,7 @@ export class AgentModelTurn implements IAgentTurn {
       maxOutputTokens,
       contextTokens: this.profile.contextTokens,
       addedBytes: added?.bytes ?? 0,
+      elidedMessages: this.segments.filter((segment) => segment.elided).length,
     };
     const sources = new Map<string, number>();
     for (const segment of this.segments) {
@@ -135,6 +199,12 @@ export class AgentModelTurn implements IAgentTurn {
       ],
       metrics,
     });
+  }
+  /** The tool id of a tool observation, as the model called it; null for anything else. */
+  private static toolId(observation: JsonValue): string | null {
+    if (typeof observation !== "object" || observation === null || Array.isArray(observation)) return null;
+    const toolId = (observation as Readonly<Record<string, JsonValue>>).toolId;
+    return typeof toolId === "string" ? toolId : null;
   }
   /** What produced an observation: a tool, the notebook, a correction or a rejection. */
   private static source(observation: JsonValue): string {

@@ -664,6 +664,8 @@ export type { IAgentWorkflow } from "./agents/IAgentWorkflow.js";
 export type { IAgentSetupInput } from "./agents/IAgentSetupInput.js";
 export type { IAgentRunOptions } from "./agents/IAgentRunOptions.js";
 export type { IAgentRunResult } from "./agents/IAgentRunResult.js";
+export { ModelTokenTally, TallyingModelGateway } from "./agents/ModelTokenTally.js";
+export type { ModelTokenUsage } from "./agents/ModelTokenTally.js";
 export type { IAgentRuntimeOptions } from "./agents/IAgentRuntimeOptions.js";
 export type { IAgentRunStores } from "./agents/IAgentRunStores.js";
 export type { IAgentRunStoreFactory } from "./agents/IAgentRunStoreFactory.js";
